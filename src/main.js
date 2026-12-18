@@ -1296,22 +1296,41 @@ async function init() {
   // Version 3: suspended components packed (20 bytes a cell, see GP).
   // Version 4: eight deposit components, packed (112 bytes a cell, see DS).
   // Version 5: eight suspended components (40 bytes a cell, see GP).
-  const STATE_VERSION = 5;
+  // Version 6: B too (velocities and held paint), so wet paint reopens as it
+  // was and carries on as it would have (v5 zeroed it: thick paint saved wet
+  // came back loose, and spread differently from the painting it was).
+  const STATE_VERSION = 6;
   async function paintingBlob() {
-    const parts = {
-      A: await readBuffer(A[parity], N * 16),
-      G: await readBuffer(G[parity], N * GB),
-      D: await readBuffer(Dbuf, N * DB),
-      aux: await readBuffer(auxBuf, N * 16),
-    };
+    // All copies in one submit, at one parity and one moment (separate
+    // awaited readbacks could straddle live frames); mapped afterwards.
+    const simTime = state.simTime, magnets = JSON.parse(JSON.stringify(state.magnets));
+    // While a wash, soften or skip runs it holds some settings at temporary
+    // values (no drying, no body, a hurried paper...) and puts them back
+    // when it ends; a file has no running pass to do that, so it keeps the
+    // settings as they were before the pass.
+    const own = (state.washing || state.skipping) && state.passValues ? state.passValues : values;
+    const want = [['A', A[parity], N * 16], ['B', B[parity], N * 16], ['G', G[parity], N * GB], ['D', Dbuf, N * DB], ['aux', auxBuf, N * 16]];
+    const enc = device.createCommandEncoder();
+    const rbs = want.map(([, src, size]) => {
+      const rb = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      enc.copyBufferToBuffer(src, 0, rb, 0, size);
+      return rb;
+    });
+    device.queue.submit([enc.finish()]);
+    const parts = {};
+    for (let k = 0; k < want.length; k++) {
+      await rbs[k].mapAsync(GPUMapMode.READ);
+      parts[want[k][0]] = rbs[k].getMappedRange().slice(0);
+      rbs[k].destroy();
+    }
     const meta = {
-      version: STATE_VERSION, W, H, simTime: state.simTime, paper: state.paper, tone: state.tone,
-      magnets: state.magnets, values, pigments: PIGMENTS.map(pg => pg.name), recipes: window.__sim.pigments.recipes(),
+      version: STATE_VERSION, W, H, simTime, paper: state.paper, tone: state.tone,
+      magnets, values: { ...own }, pigments: PIGMENTS.map(pg => pg.name), recipes: window.__sim.pigments.recipes(),
       sizes: Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, v.byteLength])),
     };
     const head = new TextEncoder().encode(JSON.stringify(meta));
     const len = new Uint32Array([head.byteLength]);
-    const blob = new Blob([len, head, parts.A, parts.G, parts.D, parts.aux]);
+    const blob = new Blob([len, head, parts.A, parts.B, parts.G, parts.D, parts.aux]);
     return new Response(blob.stream().pipeThrough(new CompressionStream('gzip'))).blob();
   }
   async function savePainting() {
@@ -1361,7 +1380,7 @@ async function init() {
     if (meta.W !== W || meta.H !== H) throw new Error(`painting is ${meta.W}x${meta.H}, canvas is ${W}x${H}`);
     let off = 4 + len;
     const take = n => { const b = raw.slice(off, off + n); off += n; return b; };
-    const a = take(meta.sizes.A); let g = take(meta.sizes.G), d = take(meta.sizes.D); const ax = take(meta.sizes.aux);
+    const a = take(meta.sizes.A), b = meta.sizes.B ? take(meta.sizes.B) : null; let g = take(meta.sizes.G), d = take(meta.sizes.D); const ax = take(meta.sizes.aux);
     if ((meta.version ?? 1) < 2) { const f = new Float32Array(ax); for (let c = 0; c < N; c++) f[c * 4 + 2] = 0; }
     // The painting's own pigments (edited or the painter's own) join the box.
     if (meta.recipes) window.__sim.pigments.apply(meta.recipes);
@@ -1386,7 +1405,7 @@ async function init() {
     }
     for (const b of A) device.queue.writeBuffer(b, 0, a);
     for (const b of G) device.queue.writeBuffer(b, 0, g);
-    for (const b of B) device.queue.writeBuffer(b, 0, new Float32Array(N * 4));
+    for (const bb of B) device.queue.writeBuffer(bb, 0, b ?? new Float32Array(N * 4));   // (before v6: at rest, nothing held)
     device.queue.writeBuffer(Dbuf, 0, d);
     device.queue.writeBuffer(auxBuf, 0, ax);
     device.queue.writeBuffer(tilesBuf, 32, new Uint32Array(TX * TY).fill(4));
@@ -1481,6 +1500,7 @@ async function init() {
     let now = await look();
     if (now.there && stage !== 'dry') return 0;
     const h = window.__sim.headless, pe = values.paperEvaporation;
+    state.passValues = { ...values };
     state.skipping = true; state.cancelSkip = false; state.onWash?.();
     let t = 0;
     if (live) {
@@ -1689,6 +1709,7 @@ async function init() {
   window.__sim.softenEdge = async line => {
     if (state.washing) throw new Error('a wash is already running');
     window.__sim.checkpoint();
+    if (!state.skipping) state.passValues = { ...values };
     state.washing = true; state.cancelWash = false; state.washReturn = state.mode; state.onWash?.();
     const mode0 = state.mode;
     try { await window.__minds.soften(line.map(([x, y]) => [x, y])); return true; }
@@ -1722,6 +1743,7 @@ async function init() {
     if (outline.mask) drawArea(outline.mask);
     const areaMask = M.maskOf(outline);
     const keep = ['brushRadius', 'brushPigment', 'mistRadius', 'dipLoad', 'startPaint'].map(k => [k, values[k]]);
+    if (!state.skipping) state.passValues = { ...values };   // (what a save keeps meanwhile: see paintingBlob)
     // (a wash's strokes are pieces of one wash, not fresh dips: their wetter starts carry no extra paint)
     const startPaint0 = values.startPaint; values.startPaint = 0;
     // ...nor push wet paint along as they go: each of a wash's short pieces shoved its paint in the

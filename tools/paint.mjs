@@ -72,6 +72,10 @@ try {
   await page.goto(APP_URL);
   await page.waitForFunction(() => window.__sim?.open, { timeout: 20_000 });
   if (open) {
+    // Lockstep from the start, so the opened sheet doesn't take however many
+    // live steps happen to pass before the script starts (a still-damp sheet
+    // then came out a little different every run). A replay needs the live loop.
+    if (!live && script && !bug && !replay) await page.evaluate(() => window.__sim.lockstep(true));
     const b64 = (await readFile(open)).toString('base64');
     await page.evaluate(async b64 => {
       const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
